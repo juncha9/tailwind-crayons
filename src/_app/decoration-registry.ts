@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
-import { ARBITRARY_VALUE_COLOR, CATEGORY_STYLES, CSS_VARIABLE_COLOR } from '../_defs';
+import { ARBITRARY_VALUE_COLOR, CATEGORY_STYLES, CSS_VARIABLE_COLOR, MAX_DECORATION_RANGES } from '../_defs';
 import { CategoryStyle, ClassToken, TailwindCategory } from '../_types';
-import { rangeFromOffsets } from '../_libs';
 
 /*
  * 토큰 raw 안에서 `--<id>` 위치를 찾는 패턴.
@@ -55,7 +54,6 @@ function buildArbitraryValueDecoration(): vscode.TextEditorDecorationType {
  * 데코레이션 인스턴스의 소유자.
  *  - 4종 데코레이션(anchor / variant / cssVariable / arbitraryValue) 생성·해제·적용을 한 곳에서 담당.
  *  - apply()는 토큰 목록에서 카테고리별 range bucket을 빌드해 setDecorations로 발행한다.
- *  - reinit()은 config 변경 시 색·스타일을 갱신하기 위해 dispose → init을 한 번에 처리.
  */
 export class DecorationRegistry implements vscode.Disposable {
     private readonly anchor = new Map<TailwindCategory, vscode.TextEditorDecorationType>();
@@ -64,12 +62,6 @@ export class DecorationRegistry implements vscode.Disposable {
     private arbitraryValue: vscode.TextEditorDecorationType | undefined;
 
     constructor() {
-        this.init();
-    }
-
-    /** config 변경 시 모든 인스턴스를 새로 만든다. */
-    reinit(): void {
-        this.dispose();
         this.init();
     }
 
@@ -97,22 +89,34 @@ export class DecorationRegistry implements vscode.Disposable {
     }
 
     /** 토큰을 카테고리별 bucket으로 모아 setDecorations로 적용한다. */
-    apply(editor: vscode.TextEditor, tokens: readonly ClassToken[], lineStarts: number[]): void {
+    apply(editor: vscode.TextEditor, tokens: Iterable<ClassToken>): boolean {
+        const rangeFromOffsets = (start: number, end: number): vscode.Range => new vscode.Range(
+            editor.document.positionAt(start), editor.document.positionAt(end)
+        );
         const anchorBuckets = this.makeBuckets();
         const variantBuckets = this.makeBuckets();
         const cssVariableRanges: vscode.Range[] = [];
         const arbitraryValueRanges: vscode.Range[] = [];
+        let rangeCount = 0;
+        let complete = true;
+        const appendRange = (bucket: vscode.Range[], start: number, end: number): boolean => {
+            if (rangeCount >= MAX_DECORATION_RANGES) {
+                complete = false;
+                return false;
+            }
+            bucket.push(rangeFromOffsets(start, end));
+            rangeCount++;
+            return true;
+        };
 
-        for (const token of tokens) {
-            anchorBuckets.get(token.category)?.push(
-                rangeFromOffsets(lineStarts, token.anchorStart, token.anchorEnd)
-            );
+        tokensLoop: for (const token of tokens) {
+            const anchorBucket = anchorBuckets.get(token.category);
+            if (anchorBucket == null) continue;
+            if (!appendRange(anchorBucket, token.anchorStart, token.anchorEnd)) break;
             // [token.start, token.anchorStart) — variant prefix / `!` / 음수 `-` 구간.
             // 비어있지 않을 때(즉, 실제 modifier가 붙은 토큰)만 누적.
             if (token.anchorStart > token.start) {
-                variantBuckets.get(token.category)?.push(
-                    rangeFromOffsets(lineStarts, token.start, token.anchorStart)
-                );
+                if (!appendRange(variantBuckets.get(token.category)!, token.start, token.anchorStart)) break;
             }
             // 토큰 raw 안의 `--<id>` 위치 — 대부분의 토큰엔 없으므로 includes로 빠르게 거른다.
             if (token.raw.includes('--')) {
@@ -120,9 +124,7 @@ export class DecorationRegistry implements vscode.Disposable {
                 let m: RegExpExecArray | null;
                 while ((m = CSS_VARIABLE_PATTERN.exec(token.raw)) !== null) {
                     const varStart = token.start + m.index;
-                    cssVariableRanges.push(
-                        rangeFromOffsets(lineStarts, varStart, varStart + m[0].length)
-                    );
+                    if (!appendRange(cssVariableRanges, varStart, varStart + m[0].length)) break tokensLoop;
                 }
             }
             // 토큰 raw 안의 `[...]` arbitrary value — 안쪽 본문만 잡는다 (대괄호 자체는 제외).
@@ -132,9 +134,7 @@ export class DecorationRegistry implements vscode.Disposable {
                 while ((m = ARBITRARY_VALUE_PATTERN.exec(token.raw)) !== null) {
                     // m.index는 `[` 위치 — 안쪽은 +1 부터 시작, m[1].length 만큼.
                     const innerStart = token.start + m.index + 1;
-                    arbitraryValueRanges.push(
-                        rangeFromOffsets(lineStarts, innerStart, innerStart + m[1].length)
-                    );
+                    if (!appendRange(arbitraryValueRanges, innerStart, innerStart + m[1].length)) break tokensLoop;
                 }
             }
         }
@@ -147,6 +147,7 @@ export class DecorationRegistry implements vscode.Disposable {
         if (this.arbitraryValue != null) {
             editor.setDecorations(this.arbitraryValue, arbitraryValueRanges);
         }
+        return complete;
     }
 
     private init(): void {

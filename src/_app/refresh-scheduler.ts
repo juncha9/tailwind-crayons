@@ -1,80 +1,69 @@
-import * as vscode from 'vscode';
-import { UPDATE_DEBOUNCE_MS } from '../_defs';
+import type * as vscode from 'vscode';
+import { MAX_PENDING_CHANGES, MAX_PENDING_CHARACTERS, UPDATE_DEBOUNCE_MS } from '../_defs';
 
-export type RefreshFn = (
-    editor: vscode.TextEditor,
-    pendingChanges: readonly vscode.TextDocumentContentChangeEvent[] | undefined
-) => void;
+const MAX_SINGLE_CHANGE_LENGTH = 200;
 
-/*
- * 에디터별 디바운스 + 변경 누적 매니저.
- *  - recordChanges : onDidChangeTextDocument에서 변경을 누적
- *  - schedule      : 디바운스 타이머 설정 (호출 시 기존 타이머는 취소)
- *  - 타이머 만료 시 누적된 changes를 refresh 콜백에 전달하고 큐 비움
- *  - fireNow       : 디바운스 우회. config 변경, visibility 변경 같은 즉시 갱신용
- *
- * dispose 후에 schedule이 호출되면 무시한다 — deactivate 직후 남은 이벤트를 견디기 위함.
- */
+export interface SingleChange {
+    readonly version: number;
+    readonly change: vscode.TextDocumentContentChangeEvent;
+}
+
+export type RefreshFn = (document: vscode.TextDocument, pending?: readonly SingleChange[]) => void;
+
+interface PendingRefresh {
+    readonly timer: NodeJS.Timeout;
+    readonly changes: readonly SingleChange[] | undefined;
+    readonly characters: number;
+}
+
+// Keep a bounded, version-contiguous batch. Unsafe or excessive batches require a full scan.
 export class RefreshScheduler implements vscode.Disposable {
-    private readonly timers = new WeakMap<vscode.TextEditor, NodeJS.Timeout>();
-    private readonly pending = new WeakMap<
-        vscode.TextEditor,
-        vscode.TextDocumentContentChangeEvent[]
-    >();
+    private readonly pending = new Map<vscode.TextDocument, PendingRefresh>();
     private disposed = false;
 
     constructor(private readonly refresh: RefreshFn) {}
 
-    recordChanges(
-        editor: vscode.TextEditor,
-        changes: readonly vscode.TextDocumentContentChangeEvent[]
-    ): void {
-        const existing = this.pending.get(editor);
-        if (existing == null) {
-            this.pending.set(editor, [...changes]);
-        } else {
-            existing.push(...changes);
-        }
+    schedule(document: vscode.TextDocument, changes: readonly vscode.TextDocumentContentChangeEvent[]): void {
+        if (this.disposed || changes.length === 0) return;
+        const previous = this.pending.get(document);
+        const change = changes[0];
+        const characters = (previous?.characters ?? 0) + change.text.length + change.rangeLength;
+        const batch = previous?.changes;
+        const canAppend = previous == null || (batch != null && batch.length < MAX_PENDING_CHANGES
+            && batch[batch.length - 1].version + 1 === document.version);
+        const pendingChanges = canAppend && changes.length === 1 && characters <= MAX_PENDING_CHARACTERS
+            && change.text.length <= MAX_SINGLE_CHANGE_LENGTH && change.rangeLength <= MAX_SINGLE_CHANGE_LENGTH
+            ? [...(batch ?? []), { version: document.version, change }]
+            : undefined;
+        if (previous != null) clearTimeout(previous.timer);
+        const timer = setTimeout(() => this.flush(document), UPDATE_DEBOUNCE_MS);
+        this.pending.set(document, { timer, changes: pendingChanges, characters: pendingChanges == null ? 0 : characters });
     }
 
-    schedule(editor: vscode.TextEditor): void {
-        if (this.disposed) {
-            return;
-        }
-        const previous = this.timers.get(editor);
-        if (previous != null) {
-            clearTimeout(previous);
-        }
-        const timer = setTimeout(() => {
-            if (this.disposed) {
-                return;
-            }
-            this.timers.delete(editor);
-            const changes = this.pending.get(editor);
-            this.pending.delete(editor);
-            this.refresh(editor, changes);
-        }, UPDATE_DEBOUNCE_MS);
-        this.timers.set(editor, timer);
+    has(document: vscode.TextDocument): boolean {
+        return this.pending.has(document);
     }
 
-    /** 디바운스 우회 즉시 갱신. 누적된 changes가 있으면 함께 전달하고 큐를 비운다. */
-    fireNow(editor: vscode.TextEditor): void {
-        if (this.disposed) {
-            return;
-        }
-        const previous = this.timers.get(editor);
-        if (previous != null) {
-            clearTimeout(previous);
-            this.timers.delete(editor);
-        }
-        const changes = this.pending.get(editor);
-        this.pending.delete(editor);
-        this.refresh(editor, changes);
+    flush(document: vscode.TextDocument): void {
+        if (this.disposed) return;
+        const changes = this.pending.get(document)?.changes;
+        this.cancel(document);
+        this.refresh(document, changes);
+    }
+
+    cancel(document: vscode.TextDocument): void {
+        const pending = this.pending.get(document);
+        if (pending != null) clearTimeout(pending.timer);
+        this.pending.delete(document);
+    }
+
+    clear(): void {
+        for (const pending of this.pending.values()) clearTimeout(pending.timer);
+        this.pending.clear();
     }
 
     dispose(): void {
-        // WeakMap이라 활성 timer 목록을 따로 추적하진 않음. disposed 플래그로
-        // 만료 콜백이 dispose 후 실행되어도 no-op이 되도록 한다.
         this.disposed = true;
+        this.clear();
     }
 }

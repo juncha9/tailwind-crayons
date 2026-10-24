@@ -5,6 +5,9 @@
 # Source files
 src/** 
 
+# Dev scripts
+scripts/**
+
 # Config files
 .gitignore
 .yarnrc
@@ -15,6 +18,7 @@ src/**
 **/*.ts
 
 # Test files
+tests/**
 **/.vscode-test.*
 .vscode-test/**
 

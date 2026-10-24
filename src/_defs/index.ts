@@ -2,6 +2,13 @@ import { CategoryStyle, SourceLanguage, TailwindCategory } from '../_types';
 
 export const UPDATE_DEBOUNCE_MS = 150;
 
+// Source length is measured in UTF-16 code units, not bytes of heap memory.
+export const MAX_DOCUMENT_CHARACTERS = 2 * 1024 * 1024;
+export const MAX_CLASS_TOKENS = 200_000;
+export const MAX_DECORATION_RANGES = 4_000;
+export const MAX_PENDING_CHANGES = 32;
+export const MAX_PENDING_CHARACTERS = 2_048;
+
 export const SUPPORTED_LANGUAGES: ReadonlySet<SourceLanguage> = new Set<SourceLanguage>([
     'typescriptreact',
     'javascriptreact',

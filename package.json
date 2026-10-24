@@ -65,6 +65,8 @@
         "build": "tsup",
         "watch": "tsup --watch",
         "typecheck": "tsc --noEmit -p ./",
+        "test": "node --test tests/*.test.cjs",
+        "benchmark": "node tests/benchmark.cjs",
         "package": "npx @vscode/vsce package",
         "publish": "npx @vscode/vsce publish"
     },

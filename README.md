@@ -21,6 +21,7 @@ Tailwind gives you the wall of utilities. Pastel helps you read it — every cla
 - **Arbitrary values supported** — `w-[calc(100%-2rem)]` and `bg-[#1a1a1a]` are tokenized correctly even with brackets containing spaces or colons
 - **Helper-aware** — picks up class strings inside `clsx()`, `cn()`, `cva()`, `twMerge()`, tagged templates (`` cn`...` ``), and namespaced calls (`lib.cn(...)`)
 - **Debounced updates** — re-highlights 150ms after edits to stay snappy on large files
+- **Viewport rendering** — highlights visible lines and a 20-line margin, updating as you scroll; split editors share document analysis
 
 ## Categories
 
@@ -58,6 +59,15 @@ clsx, cn, cx, cva, tw, twMerge, twJoin, classNames, classnames
 
 Templates with `${...}` interpolation are skipped to keep position mapping accurate.
 
+## Performance
+
+Edits inside a single class token update the cached result directly; edits across tokens, structural changes, and large bursts of edits trigger a full rescan. Hidden documents release their caches and are rescanned when shown.
+
+To keep generated or unusually dense files responsive:
+
+- Documents larger than 2,097,152 UTF-16 code units or containing more than 200,000 class tokens are skipped. Highlighting resumes once an edit brings them back within the limits.
+- Each editor applies at most 4,000 decoration ranges, visible lines first. Very dense views may be only partially highlighted; scrolling recalculates the visible ranges.
+
 ## Configuration
 
 | Setting                     | Type      | Default | Description                  |
@@ -69,6 +79,12 @@ Templates with `${...}` interpolation are skipped to keep position mapping accur
 | Command                                 | Description                                                                                         |
 | --------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `Tailwind Pastel: Toggle Highlighting` | Flip `tailwindPastel.enabled` — writes to workspace settings if defined there, otherwise to global. |
+
+## Development
+
+Run `npm test` for regression tests, `npm run typecheck` for TypeScript checks, and `npm run build` to bundle the extension.
+
+`npm run benchmark` measures editing work, three-edit bursts, unfinished helper calls, and decoration allocations for multiline and single-line documents with a mocked VS Code API. To compare with an earlier commit, use `npm run benchmark -- --baseline <git-ref>`. These measurements exclude mock document updates, the debounce wait, VS Code IPC and actual rendering; use an Extension Development Host to check UI behavior.
 
 ## License
 

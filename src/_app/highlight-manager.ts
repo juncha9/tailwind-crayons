@@ -1,10 +1,10 @@
 import * as vscode from 'vscode';
 import { CATEGORY_STYLE_MAP, SUPPORTED_LANGUAGES } from '../_defs';
-import { SourceLanguage } from '../_types';
-import { buildLineStarts } from '../_libs';
+import { ClassToken, SourceLanguage } from '../_types';
 import { DecorationRegistry } from './decoration-registry';
 import { TokenStore } from './token-store';
-import { RefreshScheduler } from './refresh-scheduler';
+import { RefreshScheduler, SingleChange } from './refresh-scheduler';
+import { coversWindows, OffsetWindow, prioritizedVisibleTokens, visibleWindows } from './visible-tokens';
 
 const CONFIG_NAMESPACE = 'tailwindPastel';
 
@@ -12,61 +12,77 @@ function isEnabled(): boolean {
     return vscode.workspace.getConfiguration(CONFIG_NAMESPACE).get<boolean>('enabled', true);
 }
 
-/*
- * 익스텐션 한 활성화 사이클의 싱글톤. 세 책임 객체를 조립하고 VSCode 이벤트를 wire한다.
- *  - DecorationRegistry : 데코레이션 인스턴스 + setDecorations 적용
- *  - TokenStore         : 문서별 토큰 캐시 + windowed 증분 재스캔
- *  - RefreshScheduler   : 에디터별 디바운스 + 변경 누적
- *
- * refresh()가 한 사이클의 본체 — text를 읽고 → 토큰 가져와 → lineStarts 빌드 →
- * 데코레이션 적용. RefreshScheduler가 디바운스 후 이걸 호출.
- */
+function isSupported(document: vscode.TextDocument): boolean {
+    return SUPPORTED_LANGUAGES.has(document.languageId as SourceLanguage);
+}
+
+interface PaintState {
+    readonly document: vscode.TextDocument;
+    readonly version: number;
+    readonly windows: readonly OffsetWindow[];
+}
+
+// Parse once per document; each split editor paints only its own viewport.
 export class HighlightManager implements vscode.Disposable {
     private readonly decorations = new DecorationRegistry();
     private readonly tokenStore = new TokenStore();
-    private readonly scheduler: RefreshScheduler;
-
-    constructor() {
-        this.scheduler = new RefreshScheduler((editor, changes) => this.refresh(editor, changes));
-    }
+    private readonly scheduler = new RefreshScheduler((document, pending) => this.refresh(document, pending));
+    private visibleEditors = new Set<vscode.TextEditor>();
+    private painted = new WeakMap<vscode.TextEditor, PaintState>();
+    private enabled = isEnabled();
+    private disposed = false;
 
     register(context: vscode.ExtensionContext): void {
         context.subscriptions.push(
-            vscode.window.onDidChangeVisibleTextEditors(editors => {
-                for (const editor of editors) {
-                    this.refresh(editor, undefined);
+            vscode.window.onDidChangeVisibleTextEditors(editors => this.syncEditors(editors)),
+            vscode.window.onDidChangeTextEditorVisibleRanges(({ textEditor }) => {
+                if (this.enabled && this.visibleEditors.has(textEditor)
+                    && !this.scheduler.has(textEditor.document)) {
+                    this.refresh(textEditor.document);
                 }
             }),
             vscode.workspace.onDidChangeTextDocument(event => {
-                const editor = vscode.window.visibleTextEditors.find(
-                    e => e.document.uri.toString() === event.document.uri.toString()
-                );
-                if (editor == null) {
-                    return;
+                if (!this.enabled || event.contentChanges.length === 0 || !isSupported(event.document)) return;
+                for (const editor of this.visibleEditors) {
+                    if (editor.document === event.document) {
+                        this.scheduler.schedule(event.document, event.contentChanges);
+                        break;
+                    }
                 }
-                /*
-                 * 디바운스 동안 다중 이벤트가 쌓이면 incremental은 포기 — 누적된 변경은 좌표계가
-                 * 서로 얽혀 단순 적용이 어려우므로, TokenStore가 1건일 때만 windowed 재스캔을
-                 * 시도하고 그 외엔 full 재스캔으로 fallback한다.
-                 */
-                this.scheduler.recordChanges(editor, event.contentChanges);
-                this.scheduler.schedule(editor);
+            }),
+            vscode.workspace.onDidCloseTextDocument(document => {
+                this.scheduler.cancel(document);
+                this.tokenStore.delete(document);
+                for (const editor of this.visibleEditors) {
+                    if (editor.document === document) {
+                        this.clearEditor(editor);
+                        this.visibleEditors.delete(editor);
+                    }
+                }
+            }),
+            // Changing a document's language also emits close/open without necessarily replacing its editor.
+            vscode.workspace.onDidOpenTextDocument(document => {
+                if (vscode.window.visibleTextEditors.some(editor => editor.document === document)) {
+                    this.syncEditors(vscode.window.visibleTextEditors);
+                }
             }),
             vscode.workspace.onDidChangeConfiguration(event => {
-                if (event.affectsConfiguration(CONFIG_NAMESPACE) === false) {
-                    return;
+                if (!event.affectsConfiguration(CONFIG_NAMESPACE) || this.disposed) return;
+                const enabled = isEnabled();
+                if (enabled === this.enabled) return;
+                this.enabled = enabled;
+                if (enabled) {
+                    this.refreshAll();
+                } else {
+                    this.scheduler.clear();
+                    this.tokenStore.clear();
+                    for (const editor of this.visibleEditors) this.clearEditor(editor);
                 }
-                this.decorations.reinit();
-                this.refreshAll();
             }),
             vscode.commands.registerCommand(`${CONFIG_NAMESPACE}.toggle`, () => this.toggleEnabled()),
             this
         );
 
-        /*
-         * 디버그(Extension Development Host) 실행에서만 토큰 카테고리를 hover로 노출.
-         * 프로덕션 사용자에겐 잡음이 되므로 등록 자체를 건다.
-         */
         if (context.extensionMode === vscode.ExtensionMode.Development) {
             for (const language of SUPPORTED_LANGUAGES) {
                 context.subscriptions.push(
@@ -77,37 +93,61 @@ export class HighlightManager implements vscode.Disposable {
                 );
             }
         }
-
-        this.refreshAll();
+        this.syncEditors(vscode.window.visibleTextEditors);
     }
 
     dispose(): void {
-        this.decorations.dispose();
+        this.disposed = true;
         this.scheduler.dispose();
+        this.tokenStore.clear();
+        this.painted = new WeakMap();
+        this.visibleEditors.clear();
+        this.decorations.dispose();
     }
 
-    private refresh(
-        editor: vscode.TextEditor,
-        pendingChanges: readonly vscode.TextDocumentContentChangeEvent[] | undefined
-    ): void {
-        const language = editor.document.languageId as SourceLanguage;
-        if (SUPPORTED_LANGUAGES.has(language) === false) {
-            return;
+    private syncEditors(editors: readonly vscode.TextEditor[]): void {
+        if (this.disposed) return;
+        const next = new Set(editors);
+        const documents = new Set(editors.map(editor => editor.document));
+        for (const previous of this.visibleEditors) {
+            if (!next.has(previous)) this.clearEditor(previous);
+            if (!documents.has(previous.document)) {
+                this.scheduler.cancel(previous.document);
+                this.tokenStore.delete(previous.document);
+            }
         }
-        if (isEnabled() === false) {
-            this.decorations.clear(editor);
-            return;
-        }
-        const text = editor.document.getText();
-        const tokens = this.tokenStore.getOrExtract(editor.document, text, pendingChanges);
-        const lineStarts = buildLineStarts(text);
-        this.decorations.apply(editor, tokens, lineStarts);
+        this.visibleEditors = next;
+        if (this.enabled) this.refreshAll();
+    }
+
+    private clearEditor(editor: vscode.TextEditor): void {
+        if (!this.painted.has(editor)) return;
+        this.decorations.clear(editor);
+        this.painted.delete(editor);
+    }
+
+    private refresh(document: vscode.TextDocument, pending?: readonly SingleChange[]): void {
+        if (this.disposed || !this.enabled || document.isClosed || !isSupported(document)) return;
+        const editors = [...this.visibleEditors].filter(editor => editor.document === document);
+        if (editors.length === 0) return;
+        const tokens = this.tokenStore.getOrExtract(document, pending);
+        for (const editor of editors) this.paint(editor, tokens);
+    }
+
+    private paint(editor: vscode.TextEditor, tokens: readonly ClassToken[]): void {
+        const previous = this.painted.get(editor);
+        const viewport = visibleWindows(editor, 0);
+        if (previous?.document === editor.document && previous.version === editor.document.version
+            && coversWindows(previous.windows, viewport)) return;
+        const windows = visibleWindows(editor);
+        const complete = this.decorations.apply(editor, prioritizedVisibleTokens(tokens, viewport, windows));
+        // A capped paint did not cover the entire padded window; scrolling must retry it.
+        this.painted.set(editor, { document: editor.document, version: editor.document.version, windows: complete ? windows : [] });
     }
 
     private refreshAll(): void {
-        for (const editor of vscode.window.visibleTextEditors) {
-            this.refresh(editor, undefined);
-        }
+        const documents = new Set([...this.visibleEditors].map(editor => editor.document));
+        for (const document of documents) this.scheduler.flush(document);
     }
 
     /*
@@ -140,12 +180,12 @@ export class HighlightManager implements vscode.Disposable {
         if (SUPPORTED_LANGUAGES.has(language) === false) {
             return null;
         }
-        if (isEnabled() === false) {
+        if (this.enabled === false) {
             return null;
         }
         const offset = document.offsetAt(position);
-        const tokens = this.tokenStore.getOrExtract(document, document.getText(), undefined);
-        const hit = tokens.find(t => t.start <= offset && offset <= t.end);
+        const tokens = this.tokenStore.getOrExtract(document);
+        const hit = tokens.find(t => t.start <= offset && offset < t.end);
         if (hit == null) {
             return null;
         }
