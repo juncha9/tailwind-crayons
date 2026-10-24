@@ -2,7 +2,7 @@
     "name": "tailwind-pastel",
     "displayName": "Tailwind Pastel",
     "description": "Highlights Tailwind utility classes by category with distinct colors for visual scanning",
-    "version": "0.0.2",
+    "version": "0.1.0",
     "publisher": "alkemic-studio",
     "license": "MIT",
     "icon": "icon.png",
